@@ -1,0 +1,129 @@
+import hashlib
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import pytest
+from conftest import DEV, PROD
+
+from mosaic_store import ConfigError, ContractError, MosaicStore, NotFoundError, StoreError
+
+DATA = b"# Annual report"
+SHA = hashlib.sha256(DATA).hexdigest()
+SOURCE = "https://example.com/report.pdf"
+RID = "ri.mio.main.media-item.0a1b-2c3d"
+
+
+def keys(r2: Any, bucket: str) -> list[str]:
+    return [item["Key"] for item in r2.list_objects_v2(Bucket=bucket).get("Contents", [])]
+
+
+def test_put_writes_a_flat_key_with_bronze_metadata(r2: Any) -> None:
+    result = MosaicStore(DEV).put(
+        DATA,
+        prefix="markdown",
+        ext=".md",
+        source_uri=SOURCE,
+        sha256=SHA,
+        media_rid=RID,
+        content_type="text/markdown",
+    )
+
+    assert (result.bucket, result.key) == ("scratch", f"markdown/{SHA}.md")
+    assert (result.sha256, result.status) == (SHA, "created")
+    assert keys(r2, "p123-mosaic") == []
+    stored = r2.get_object(Bucket="scratch", Key=result.key)
+    assert stored["Body"].read() == DATA
+    assert stored["ContentType"] == "text/markdown"
+    ingested_at = datetime.fromisoformat(stored["Metadata"].pop("ingested_at"))
+    assert ingested_at.utcoffset() == timedelta(0)
+    assert abs(datetime.now(UTC) - ingested_at) < timedelta(minutes=1)
+    assert stored["Metadata"] == {"sha256": SHA, "source_uri": SOURCE, "media_rid": RID}
+
+
+def test_prod_credentials_write_production(r2: Any) -> None:
+    result = MosaicStore(PROD).put(DATA, prefix="markdown", ext=".meta.json", source_uri=SOURCE)
+    assert result.bucket == "p123-mosaic"
+    assert keys(r2, "p123-mosaic") == [f"markdown/{SHA}.meta.json"]
+
+
+def test_second_put_leaves_the_first_untouched(r2: Any) -> None:
+    store = MosaicStore(DEV)
+    first = store.put(DATA, prefix="markdown", ext=".md", source_uri=SOURCE)
+    second = store.put(DATA, prefix="markdown", ext=".md", source_uri="https://example.com/other")
+
+    assert second.status == "already_exists"
+    assert second.key == first.key
+    assert store.inspect(first.key, bucket="scratch").metadata["source_uri"] == SOURCE
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [
+        {"prefix": ""},
+        {"prefix": "markdown/2026"},
+        {"prefix": "markdown/"},
+        {"prefix": ".."},
+        {"ext": ""},
+        {"ext": "md"},
+        {"ext": "/a.md"},
+        {"source_uri": ""},
+        {"source_uri": "report.pdf"},
+        {"source_uri": "https://example.com/a b.pdf"},
+        {"source_uri": "https://example.com/é.pdf"},
+        {"sha256": "0" * 64},
+        {"media_rid": "not-a-rid"},
+    ],
+)
+def test_contract_violations_are_refused(r2: Any, broken: dict[str, str]) -> None:
+    valid = {"prefix": "markdown", "ext": ".md", "source_uri": SOURCE}
+    with pytest.raises(ContractError):
+        MosaicStore(DEV).put(DATA, **(valid | broken))
+    assert keys(r2, "scratch") == []
+
+
+def test_dev_write_to_production_fails_before_any_client_exists(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def no_client(*args: object, **kwargs: object) -> None:
+        pytest.fail("a client was created")
+
+    monkeypatch.setattr("mosaic_store.store.boto3.client", no_client)
+    store = MosaicStore(DEV | {"R2_SCRATCH_BUCKET": "p123-mosaic"})
+    with pytest.raises(ConfigError, match="p123-mosaic"):
+        store.put(DATA, prefix="markdown", ext=".md", source_uri=SOURCE)
+
+
+def test_read_takes_the_bucket(r2: Any) -> None:
+    r2.put_object(Bucket="p123-mosaic", Key="documents/old/a.pdf", Body=b"prod")
+    r2.put_object(Bucket="scratch", Key="documents/old/a.pdf", Body=b"scratch")
+    store = MosaicStore(DEV)
+    assert store.read("documents/old/a.pdf") == b"prod"
+    assert store.read("documents/old/a.pdf", bucket="scratch") == b"scratch"
+
+
+def test_missing_object_is_not_found(r2: Any) -> None:
+    store = MosaicStore(DEV)
+    for action in (store.read, store.inspect):
+        with pytest.raises(NotFoundError, match="nope"):
+            action("nope")
+
+
+def test_r2_refusal_is_a_store_error(r2: Any) -> None:
+    store = MosaicStore(DEV | {"R2_READ_BUCKET": "no-such-bucket"})
+    with pytest.raises(StoreError, match="no-such-bucket") as caught:
+        store.read("a")
+    assert not isinstance(caught.value, NotFoundError)
+
+
+def test_bad_endpoint_is_a_store_error() -> None:
+    with pytest.raises(StoreError, match="Invalid endpoint"):
+        MosaicStore(DEV | {"R2_ENDPOINT": "https://bad_host!"}).read("a")
+
+
+def test_ls_follows_every_page(r2: Any) -> None:
+    for number in range(1005):
+        r2.put_object(Bucket="p123-mosaic", Key=f"markdown/{number:04}", Body=b"x")
+    r2.put_object(Bucket="p123-mosaic", Key="documents/a", Body=b"x")
+    found = list(MosaicStore(DEV).ls("markdown/"))
+    assert [item.key for item in found] == [f"markdown/{number:04}" for number in range(1005)]
+    assert found[0].size == 1

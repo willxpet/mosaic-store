@@ -47,10 +47,11 @@ root_package = "mosaic_store"
 include_external_packages = true
 
 [[tool.importlinter.contracts]]
-name = "config -> errors"
+name = "store -> config | contract -> errors"
 type = "layers"
 layers = [
-    "mosaic_store.config",
+    "mosaic_store.store",
+    "mosaic_store.config | mosaic_store.contract",
     "mosaic_store.errors",
 ]
 
@@ -59,6 +60,7 @@ name = "only store may use boto3"
 type = "forbidden"
 source_modules = [
     "mosaic_store.config",
+    "mosaic_store.contract",
     "mosaic_store.errors",
 ]
 forbidden_modules = ["boto3", "botocore"]
