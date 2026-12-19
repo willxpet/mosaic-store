@@ -11,7 +11,7 @@ from mosaic_store.config import BucketName
 from mosaic_store.errors import StoreError
 from mosaic_store.store import MosaicStore
 
-_BRONZE = ("sha256", "media_rid", "ingested_at", "source_uri")
+_BRONZE = ("sha256", "source_sha256", "media_rid", "ingested_at", "source_uri")
 
 
 def main(argv: Sequence[str] | None = None) -> int:

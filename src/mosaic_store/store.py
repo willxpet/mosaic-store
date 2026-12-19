@@ -13,7 +13,7 @@ from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
 from mosaic_store.config import Access, BucketName, read_access, write_access
-from mosaic_store.contract import bronze_record
+from mosaic_store.contract import BronzeRecord, bronze_record
 from mosaic_store.errors import NotFoundError, StoreError
 
 if TYPE_CHECKING:
@@ -24,7 +24,11 @@ _MAX_CONNECTIONS = 32
 
 @dataclass(frozen=True)
 class PutResult:
-    """Where the data lives, and whether this call wrote it or it was already there."""
+    """Where the data lives, and whether this call wrote it or it was already there.
+
+    `sha256` is the hash of the data passed in. It is also the stored object's hash, except when
+    `put(key_sha256=...)` finds that other data already has the key.
+    """
 
     bucket: str
     key: str
@@ -74,14 +78,17 @@ class MosaicStore:
         source_uri: str,
         sha256: str | None = None,
         media_rid: str | None = None,
+        key_sha256: str | None = None,
         content_type: str = "application/octet-stream",
     ) -> PutResult:
         """Write `data` once to `<prefix>/<sha256><ext>` with its bronze metadata.
 
         A `sha256` that does not match `data` is refused. An object that already exists is left
         untouched, metadata included, and reported as "already_exists".
+
+        For data derived from another file, pass that file's hash as `key_sha256`: it names the
+        object instead and is stored as `source_sha256`.
         """
-        access = write_access(self._env)
         record = bronze_record(
             data,
             prefix=prefix,
@@ -89,7 +96,12 @@ class MosaicStore:
             source_uri=source_uri,
             sha256=sha256,
             media_rid=media_rid,
+            key_sha256=key_sha256,
         )
+        return self._write(record, data, content_type)
+
+    def _write(self, record: BronzeRecord, data: bytes, content_type: str) -> PutResult:
+        access = write_access(self._env)
         status: Literal["created", "already_exists"] = "created"
         with _r2_errors(access.bucket, record.key):
             try:

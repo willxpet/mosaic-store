@@ -50,6 +50,9 @@ store.ls("markdown/")  # iterates over production, the default bucket
 store one too. Errors are all `StoreError`: `ConfigError`, `ContractError`, `NotFoundError`, or
 R2's own.
 
+For data derived from another file, pass that file's hash as `key_sha256`. It names the object and
+is stored as `source_sha256`; `sha256` is still the hash of the data itself.
+
 In prod mode `bucket="prod"` means `R2_BUCKET`, and there is no scratch.
 
 ## Command line

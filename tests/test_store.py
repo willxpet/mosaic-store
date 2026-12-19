@@ -5,7 +5,14 @@ from typing import Any
 import pytest
 from conftest import DEV, PROD
 
-from mosaic_store import ConfigError, ContractError, MosaicStore, NotFoundError, StoreError
+from mosaic_store import (
+    ConfigError,
+    ContractError,
+    MosaicStore,
+    NotFoundError,
+    PutResult,
+    StoreError,
+)
 
 DATA = b"# Annual report"
 SHA = hashlib.sha256(DATA).hexdigest()
@@ -74,6 +81,9 @@ def test_second_put_leaves_the_first_untouched(r2: Any) -> None:
         {"media_rid": ""},
         {"media_rid": "a/b"},
         {"media_rid": "a" * 129},
+        {"key_sha256": ""},
+        {"key_sha256": "A" * 64},
+        {"key_sha256": "a" * 63},
     ],
 )
 def test_contract_violations_are_refused(r2: Any, broken: dict[str, str]) -> None:
@@ -81,6 +91,24 @@ def test_contract_violations_are_refused(r2: Any, broken: dict[str, str]) -> Non
     with pytest.raises(ContractError):
         MosaicStore(DEV).put(DATA, **(valid | broken))
     assert keys(r2, "scratch") == []
+
+
+def test_derived_data_is_named_by_its_source(r2: Any) -> None:
+    store = MosaicStore(DEV)
+    source_sha = "a" * 64
+
+    def put(data: bytes) -> PutResult:
+        return store.put(
+            data, prefix="markdown", ext=".md", source_uri=SOURCE, key_sha256=source_sha
+        )
+
+    result = put(DATA)
+    assert (result.key, result.sha256) == (f"markdown/{source_sha}.md", SHA)
+    metadata = store.inspect(result.key, bucket="scratch").metadata
+    assert (metadata["sha256"], metadata["source_sha256"]) == (SHA, source_sha)
+
+    assert put(b"a later extraction").status == "already_exists"
+    assert store.read(result.key, bucket="scratch") == DATA
 
 
 @pytest.mark.parametrize("rid", ["rid-000001", RID, "a" * 128])
