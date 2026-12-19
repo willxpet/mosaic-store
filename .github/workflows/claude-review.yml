@@ -1,0 +1,155 @@
+# Claude PR review + auto-approval, running on your Claude subscription (no API key, no Linear credits).
+#
+# One-time setup per repo:
+#   1. On your machine:  claude setup-token
+#      Repo → Settings → Secrets and variables → Actions → New secret
+#      Name: CLAUDE_CODE_OAUTH_TOKEN   Value: the token it printed
+#   2. Repo → Settings → Actions → General → Workflow permissions:
+#      tick "Allow GitHub Actions to create and approve pull requests"
+#   3. Put your review rules in .github/claude-review.md (copy the one supplied alongside this file).
+#   4. Optional: Repo → Settings → Secrets and variables → Actions → Variables
+#        CLAUDE_AUTO_MERGE = true   → also squash-merge PRs that pass the gate (default: approve only)
+#        CLAUDE_MODEL      = opus   → default is sonnet, which uses less of your plan's limits
+#
+# Cost: public repos are free; private repos use your 2,000 free Actions minutes a month.
+# Your Actions budget is $0 with "usage blocked", so GitHub stops rather than charges.
+
+name: Claude review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+# A new push cancels the review still running for the old one, so minutes aren't wasted.
+concurrency:
+  group: claude-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write        # only needed if CLAUDE_AUTO_MERGE is true
+  pull-requests: write
+  issues: write
+
+jobs:
+  review:
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      PR: ${{ github.event.pull_request.number }}
+      BASE: ${{ github.event.pull_request.base.sha }}
+      HEAD: ${{ github.event.pull_request.head.sha }}
+
+      # Never auto-approved, whatever Claude says. Edit to suit (extended regex, matched against changed file paths).
+      PROTECTED_PATHS: '^(migrations/|apps/mcp-server/|.*writeback.*|\.github/|.*\.env|.*secrets?.*|.*(r2|R2).*sign.*)'
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Changed files and protected-path check
+        id: files
+        run: |
+          git diff --name-only "$BASE" "$HEAD" > /tmp/changed.txt
+          echo "Changed files:"; cat /tmp/changed.txt
+          if grep -Eq "$PROTECTED_PATHS" /tmp/changed.txt; then
+            echo "protected=true" >> "$GITHUB_OUTPUT"
+            echo "Protected paths touched:"; grep -E "$PROTECTED_PATHS" /tmp/changed.txt
+          else
+            echo "protected=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run Claude review
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          MODEL: ${{ vars.CLAUDE_MODEL || 'sonnet' }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          mkdir -p .claude-review
+          RULES=".github/claude-review.md"
+          [ -f "$RULES" ] || RULES="(no .github/claude-review.md in this repo; use general good practice)"
+
+          cat > /tmp/prompt.md <<EOF
+          You are reviewing pull request #$PR in this repository. Do not modify any source files.
+
+          PR title: $PR_TITLE
+          PR description:
+          $PR_BODY
+
+          See the change with: git diff $BASE $HEAD   (changed files are listed in /tmp/changed.txt)
+          Read surrounding code, CLAUDE.md, linked Work Orders and Blueprints in the repo as needed.
+
+          Review criteria: follow the instructions in $RULES
+
+          Then write exactly two files and nothing else:
+
+          1. .claude-review/review.md: your review for the PR author, in Markdown. List each finding with
+             file:line, why it matters, and a suggested fix. If there are no findings, say so in one line.
+
+          2. .claude-review/verdict.json: exactly this shape, valid JSON:
+             {"risk": "low" | "medium" | "high", "blocking_findings": <integer>, "decision": "approve" | "needs_human" | "changes_requested", "summary": "<one sentence>"}
+             - "approve" only if risk is low AND blocking_findings is 0.
+             - "changes_requested" if anything breaks an invariant or rule in the criteria.
+             - otherwise "needs_human".
+             - Tests deleted or skipped, dependency major-version bumps, auth/secrets changes: never "approve".
+          EOF
+
+          npx -y @anthropic-ai/claude-code@latest -p "$(cat /tmp/prompt.md)" \
+            --model "$MODEL" \
+            --max-turns 40 \
+            --allowedTools "Read,Grep,Glob,Write(.claude-review/**),Edit(.claude-review/**),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(cat /tmp/changed.txt)" \
+            > /tmp/claude-output.txt 2>&1 || echo "Claude exited non-zero; treating as needs_human."
+          tail -n 40 /tmp/claude-output.txt
+
+      - name: Decide
+        id: decide
+        run: |
+          V=.claude-review/verdict.json
+          if [ -f "$V" ] && jq -e '.decision and .risk and (.blocking_findings|type=="number")' "$V" >/dev/null 2>&1; then
+            DECISION=$(jq -r .decision "$V"); RISK=$(jq -r .risk "$V"); BLOCKING=$(jq -r .blocking_findings "$V")
+          else
+            DECISION=needs_human; RISK=unknown; BLOCKING=unknown
+            echo "Claude produced no valid verdict — needs a human." > .claude-review/review.md
+          fi
+
+          # Fail safe: Claude's "approve" only stands if every hard rule also holds.
+          if [ "$DECISION" = "approve" ]; then
+            if [ "$RISK" != "low" ] || [ "$BLOCKING" != "0" ]; then DECISION=needs_human; fi
+            if [ "${{ steps.files.outputs.protected }}" = "true" ]; then
+              DECISION=needs_human
+              printf '\n\n> Not auto-approved: this PR touches protected paths.\n' >> .claude-review/review.md
+            fi
+          fi
+          echo "decision=$DECISION" >> "$GITHUB_OUTPUT"
+          echo "risk=$RISK" >> "$GITHUB_OUTPUT"
+          echo "Decision: $DECISION (risk $RISK, blocking $BLOCKING)"
+
+      - name: Post review
+        run: |
+          DECISION="${{ steps.decide.outputs.decision }}"
+          { echo "### Claude review — **$DECISION** (risk: ${{ steps.decide.outputs.risk }})"; echo; cat .claude-review/review.md; } > /tmp/body.md
+          if [ "$DECISION" = "approve" ]; then
+            gh pr review "$PR" --approve --body-file /tmp/body.md
+          else
+            gh pr review "$PR" --comment --body-file /tmp/body.md
+          fi
+
+      - name: Open or update a GitHub issue for blocking problems (syncs to Linear)
+        if: steps.decide.outputs.decision == 'changes_requested'
+        run: |
+          gh label create claude-review --color B60205 --description "Problems found by Claude review" --force
+          TITLE="Claude review: problems in PR #$PR"
+          EXISTING=$(gh issue list --label claude-review --state open --search "\"$TITLE\" in:title" --json number --jq '.[0].number')
+          { echo "PR: ${{ github.event.pull_request.html_url }}"; echo; cat .claude-review/review.md; } > /tmp/issue.md
+          if [ -n "$EXISTING" ]; then
+            gh issue comment "$EXISTING" --body-file /tmp/issue.md
+          else
+            gh issue create --title "$TITLE" --label claude-review --body-file /tmp/issue.md
+          fi
+
+      - name: Auto-merge (only if CLAUDE_AUTO_MERGE is true)
+        if: steps.decide.outputs.decision == 'approve' && vars.CLAUDE_AUTO_MERGE == 'true'
+        run: gh pr merge "$PR" --squash --delete-branch
