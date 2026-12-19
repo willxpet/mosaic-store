@@ -11,6 +11,8 @@ _PREFIX = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]*")
 _EXTENSION = re.compile(r"(\.[A-Za-z0-9]+)+")
 _MEDIA_RID = re.compile(r"[A-Za-z0-9._-]{1,128}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+# No leading dot, so never '.' or '..'.
+_RUN_ID = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]*")
 # Object metadata travels in HTTP headers, so anything else must be percent-encoded first.
 _SOURCE_URI = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:[!-~]+")
 
@@ -53,6 +55,15 @@ def bronze_record(
     if key_sha256 is not None:
         extra["source_sha256"] = key_sha256
     return _record(prefix, f"{key_sha256 or digest}{ext}", digest, source_uri, extra)
+
+
+def log_record(data: bytes, *, prefix: str, run_id: str, source_uri: str) -> BronzeRecord:
+    """Name and describe one run's log, the only object that is not named by a hash."""
+    if not _RUN_ID.fullmatch(run_id):
+        raise ContractError(
+            f"run_id must be letters, digits, '.', '_' or '-', not starting with '.': {run_id!r}"
+        )
+    return _record(prefix, f"_runs/{run_id}.json", hashlib.sha256(data).hexdigest(), source_uri, {})
 
 
 def _record(

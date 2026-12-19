@@ -13,7 +13,7 @@ from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
 from mosaic_store.config import Access, BucketName, read_access, write_access
-from mosaic_store.contract import BronzeRecord, bronze_record
+from mosaic_store.contract import BronzeRecord, bronze_record, log_record
 from mosaic_store.errors import NotFoundError, StoreError
 
 if TYPE_CHECKING:
@@ -27,7 +27,7 @@ class PutResult:
     """Where the data lives, and whether this call wrote it or it was already there.
 
     `sha256` is the hash of the data passed in. It is also the stored object's hash, except when
-    `put(key_sha256=...)` finds that other data already has the key.
+    `put(key_sha256=...)` or `put_log` finds that other data already has the key.
     """
 
     bucket: str
@@ -99,6 +99,11 @@ class MosaicStore:
             key_sha256=key_sha256,
         )
         return self._write(record, data, content_type)
+
+    def put_log(self, prefix: str, run_id: str, data: bytes, source_uri: str) -> PutResult:
+        """Write one run's JSON log once to `<prefix>/_runs/<run_id>.json`."""
+        record = log_record(data, prefix=prefix, run_id=run_id, source_uri=source_uri)
+        return self._write(record, data, "application/json")
 
     def _write(self, record: BronzeRecord, data: bytes, content_type: str) -> PutResult:
         access = write_access(self._env)

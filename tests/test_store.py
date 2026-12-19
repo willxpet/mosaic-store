@@ -118,6 +118,38 @@ def test_media_rid_may_be_any_safe_identifier(r2: Any, rid: str) -> None:
     assert store.inspect(key, bucket="scratch").metadata["media_rid"] == rid
 
 
+def test_put_log_writes_once_under_runs(r2: Any) -> None:
+    store = MosaicStore(DEV)
+    run_id = "20261219T063000Z_0a1b2c3d"
+    result = store.put_log("markdown", run_id, b"{}", SOURCE)
+
+    assert (result.key, result.status) == (f"markdown/_runs/{run_id}.json", "created")
+    info = store.inspect(result.key, bucket="scratch")
+    assert info.content_type == "application/json"
+    assert info.metadata.pop("ingested_at")
+    assert info.metadata == {"sha256": hashlib.sha256(b"{}").hexdigest(), "source_uri": SOURCE}
+
+    assert store.put_log("markdown", run_id, b"[]", SOURCE).status == "already_exists"
+    assert store.read(result.key, bucket="scratch") == b"{}"
+
+
+@pytest.mark.parametrize(
+    ("prefix", "run_id", "source_uri"),
+    [
+        ("markdown", "", SOURCE),
+        ("markdown", "a/b", SOURCE),
+        ("markdown", "a\\b", SOURCE),
+        ("markdown", "..", SOURCE),
+        ("a/b", "run", SOURCE),
+        ("markdown", "run", "report.pdf"),
+    ],
+)
+def test_put_log_refuses_unsafe_names(r2: Any, prefix: str, run_id: str, source_uri: str) -> None:
+    with pytest.raises(ContractError):
+        MosaicStore(DEV).put_log(prefix, run_id, b"{}", source_uri)
+    assert keys(r2, "scratch") == []
+
+
 def test_dev_write_to_production_fails_before_any_client_exists(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -128,6 +160,8 @@ def test_dev_write_to_production_fails_before_any_client_exists(
     store = MosaicStore(DEV | {"R2_SCRATCH_BUCKET": "p123-mosaic"})
     with pytest.raises(ConfigError, match="p123-mosaic"):
         store.put(DATA, prefix="markdown", ext=".md", source_uri=SOURCE)
+    with pytest.raises(ConfigError, match="p123-mosaic"):
+        store.put_log("markdown", "run", b"{}", SOURCE)
 
 
 def test_read_takes_the_bucket(r2: Any) -> None:

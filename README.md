@@ -53,6 +53,9 @@ R2's own.
 For data derived from another file, pass that file's hash as `key_sha256`. It names the object and
 is stored as `source_sha256`; `sha256` is still the hash of the data itself.
 
+`store.put_log("markdown", run_id, data, source_uri)` writes a run's JSON log once to
+`markdown/_runs/<run_id>.json`. Everything else is flat.
+
 In prod mode `bucket="prod"` means `R2_BUCKET`, and there is no scratch.
 
 ## Command line
