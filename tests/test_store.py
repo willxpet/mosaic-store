@@ -71,7 +71,9 @@ def test_second_put_leaves_the_first_untouched(r2: Any) -> None:
         {"source_uri": "https://example.com/a b.pdf"},
         {"source_uri": "https://example.com/é.pdf"},
         {"sha256": "0" * 64},
-        {"media_rid": "not-a-rid"},
+        {"media_rid": ""},
+        {"media_rid": "a/b"},
+        {"media_rid": "a" * 129},
     ],
 )
 def test_contract_violations_are_refused(r2: Any, broken: dict[str, str]) -> None:
@@ -79,6 +81,13 @@ def test_contract_violations_are_refused(r2: Any, broken: dict[str, str]) -> Non
     with pytest.raises(ContractError):
         MosaicStore(DEV).put(DATA, **(valid | broken))
     assert keys(r2, "scratch") == []
+
+
+@pytest.mark.parametrize("rid", ["rid-000001", RID, "a" * 128])
+def test_media_rid_may_be_any_safe_identifier(r2: Any, rid: str) -> None:
+    store = MosaicStore(DEV)
+    key = store.put(DATA, prefix="markdown", ext=".md", source_uri=SOURCE, media_rid=rid).key
+    assert store.inspect(key, bucket="scratch").metadata["media_rid"] == rid
 
 
 def test_dev_write_to_production_fails_before_any_client_exists(

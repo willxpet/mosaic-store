@@ -9,7 +9,7 @@ from mosaic_store.errors import ContractError
 
 _PREFIX = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]*")
 _EXTENSION = re.compile(r"(\.[A-Za-z0-9]+)+")
-_MEDIA_RID = re.compile(r"ri\.[a-z][a-z0-9-]*\.[a-z0-9-]*\.[a-z][a-z0-9-]*\.[A-Za-z0-9._-]+")
+_MEDIA_RID = re.compile(r"[A-Za-z0-9._-]{1,128}")
 # Object metadata travels in HTTP headers, so anything else must be percent-encoded first.
 _SOURCE_URI = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:[!-~]+")
 
@@ -43,7 +43,7 @@ def bronze_record(
         )
     if media_rid is not None and not _MEDIA_RID.fullmatch(media_rid):
         raise ContractError(
-            f"media_rid must look like 'ri.service.instance.type.id', not {media_rid!r}"
+            f"media_rid must be 1 to 128 letters, digits, '.', '_' or '-', not {media_rid!r}"
         )
     digest = hashlib.sha256(data).hexdigest()
     if sha256 is not None and sha256 != digest:

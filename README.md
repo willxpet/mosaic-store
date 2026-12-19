@@ -46,8 +46,9 @@ store.ls("markdown/")  # iterates over production, the default bucket
 ```
 
 `put` computes the SHA-256 of the data and stores it with `ingested_at` and `source_uri`. Pass
-`sha256` to have it checked, and `media_rid` to store one too. Errors are all `StoreError`:
-`ConfigError`, `ContractError`, `NotFoundError`, or R2's own.
+`sha256` to have it checked, and `media_rid` (up to 128 letters, digits, `.`, `_` or `-`) to
+store one too. Errors are all `StoreError`: `ConfigError`, `ContractError`, `NotFoundError`, or
+R2's own.
 
 In prod mode `bucket="prod"` means `R2_BUCKET`, and there is no scratch.
 
