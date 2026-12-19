@@ -1,0 +1,70 @@
+# Turns a failed workflow run into a GitHub issue (label: ci-failure).
+# This repo is linked to Linear's GitHub issue sync, so the issue appears in Linear automatically.
+# One open issue per workflow + branch: repeat failures add a comment instead of a new issue,
+# and the issue closes itself when that workflow passes again on the same branch.
+
+name: CI failure to issue
+
+on:
+  workflow_run:
+    workflows: ["*"]
+    types: [completed]
+
+permissions:
+  issues: write
+  actions: read
+
+jobs:
+  report:
+    # Never react to this workflow itself (avoids loops); ignore cancelled/skipped runs.
+    if: >
+      github.event.workflow_run.name != 'CI failure to issue' &&
+      (github.event.workflow_run.conclusion == 'failure' ||
+       github.event.workflow_run.conclusion == 'timed_out' ||
+       github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      WF_NAME: ${{ github.event.workflow_run.name }}
+      BRANCH: ${{ github.event.workflow_run.head_branch }}
+      CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+      RUN_URL: ${{ github.event.workflow_run.html_url }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      SHA: ${{ github.event.workflow_run.head_sha }}
+      COMMIT_MSG: ${{ github.event.workflow_run.head_commit.message }}
+      ACTOR: ${{ github.event.workflow_run.actor.login }}
+    steps:
+      - name: Open, update or close the issue
+        run: |
+          TITLE="CI failed: $WF_NAME on $BRANCH"
+          EXISTING=$(gh issue list --label ci-failure --state open --limit 100 --json number,title \
+            --jq ".[] | select(.title == \"$TITLE\") | .number" | head -n1)
+
+          if [ "$CONCLUSION" = "success" ]; then
+            if [ -n "$EXISTING" ]; then
+              gh issue close "$EXISTING" --comment "Fixed: [$WF_NAME passed]($RUN_URL) on \`$BRANCH\` at ${SHA:0:7}."
+            fi
+            exit 0
+          fi
+
+          FAILED_JOBS=$(gh run view "$RUN_ID" --json jobs \
+            --jq '.jobs[] | select(.conclusion=="failure" or .conclusion=="timed_out") | "- \(.name)"' 2>/dev/null || true)
+          FIRST_LINE=$(printf '%s' "$COMMIT_MSG" | head -n1)
+
+          {
+            echo "**$WF_NAME** $CONCLUSION on \`$BRANCH\`"
+            echo
+            echo "- Run: $RUN_URL"
+            echo "- Commit: ${SHA:0:7} — $FIRST_LINE"
+            echo "- Triggered by: @$ACTOR"
+            if [ -n "$FAILED_JOBS" ]; then echo; echo "Failed jobs:"; echo "$FAILED_JOBS"; fi
+          } > /tmp/body.md
+
+          if [ -n "$EXISTING" ]; then
+            gh issue comment "$EXISTING" --body-file /tmp/body.md
+          else
+            gh label create ci-failure --color D93F0B --description "A workflow run failed" --force
+            gh issue create --title "$TITLE" --label ci-failure --body-file /tmp/body.md
+          fi
