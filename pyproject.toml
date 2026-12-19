@@ -1,0 +1,65 @@
+[project]
+name = "mosaic-store"
+version = "0.1.0"
+description = "The only way in and out of Cloudflare R2: write-once, content-addressed, with provenance."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = ["boto3>=1.36"]
+
+[dependency-groups]
+dev = [
+    "pytest",
+    "ruff",
+    "mypy",
+    "import-linter",
+    "boto3-stubs[s3]",
+    "moto[s3]>=5",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mosaic_store"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "C90", "RUF"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--strict-markers"
+filterwarnings = ["error"]
+
+[tool.importlinter]
+root_package = "mosaic_store"
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+name = "config -> errors"
+type = "layers"
+layers = [
+    "mosaic_store.config",
+    "mosaic_store.errors",
+]
+
+[[tool.importlinter.contracts]]
+name = "only store may use boto3"
+type = "forbidden"
+source_modules = [
+    "mosaic_store.config",
+    "mosaic_store.errors",
+]
+forbidden_modules = ["boto3", "botocore"]
+allow_indirect_imports = true
