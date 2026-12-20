@@ -52,7 +52,8 @@ jobs:
       - name: Changed files and protected-path check
         id: files
         run: |
-          git diff --name-only "$BASE" "$HEAD" > /tmp/changed.txt
+          # Three dots: only this PR's own changes, measured from where the branch left main.
+          git diff --name-only "$BASE"..."$HEAD" > /tmp/changed.txt
           echo "Changed files:"; cat /tmp/changed.txt
           if grep -Eq "$PROTECTED_PATHS" /tmp/changed.txt; then
             echo "protected=true" >> "$GITHUB_OUTPUT"
@@ -73,36 +74,69 @@ jobs:
           [ -f "$RULES" ] || RULES="(no .github/claude-review.md in this repo; use general good practice)"
 
           cat > /tmp/prompt.md <<EOF
-          You are reviewing pull request #$PR in this repository. Do not modify any source files.
+          You are reviewing pull request #$PR in this repository. This is a read-only review:
+          do not create, edit or delete any file, and do not start work orders.
 
           PR title: $PR_TITLE
           PR description:
           $PR_BODY
 
-          See the change with: git diff $BASE $HEAD   (changed files are listed in /tmp/changed.txt)
-          Read surrounding code, CLAUDE.md, linked Work Orders and Blueprints in the repo as needed.
+          See the change with: git diff $BASE...$HEAD   (three dots: only this PR's changes;
+          the changed files are listed in /tmp/changed.txt)
+          Read surrounding code, CLAUDE.md, AGENTS.md, linked Work Orders and Blueprints as needed.
 
           Review criteria: follow the instructions in $RULES
 
-          Then write exactly two files and nothing else:
+          Reply with your review for the PR author in Markdown: each finding with file:line,
+          why it matters and a suggested fix. If there are no findings, say so in one line.
 
-          1. .claude-review/review.md: your review for the PR author, in Markdown. List each finding with
-             file:line, why it matters, and a suggested fix. If there are no findings, say so in one line.
+          Then end your reply with this marker line and one line of JSON, and nothing after it:
+          <<<VERDICT>>>
+          {"risk": "low" | "medium" | "high", "blocking_findings": <integer>, "decision": "approve" | "needs_human" | "changes_requested", "summary": "<one sentence>"}
 
-          2. .claude-review/verdict.json: exactly this shape, valid JSON:
-             {"risk": "low" | "medium" | "high", "blocking_findings": <integer>, "decision": "approve" | "needs_human" | "changes_requested", "summary": "<one sentence>"}
-             - "approve" only if risk is low AND blocking_findings is 0.
-             - "changes_requested" if anything breaks an invariant or rule in the criteria.
-             - otherwise "needs_human".
-             - Tests deleted or skipped, dependency major-version bumps, auth/secrets changes: never "approve".
+          Rules for the verdict:
+          - "approve" only if risk is low AND blocking_findings is 0.
+          - "changes_requested" if anything breaks an invariant or rule in the criteria.
+          - otherwise "needs_human".
+          - Tests deleted or skipped, dependency major-version bumps, auth/secrets changes: never "approve".
           EOF
 
           npx -y @anthropic-ai/claude-code@latest -p "$(cat /tmp/prompt.md)" \
             --model "$MODEL" \
             --max-turns 40 \
-            --allowedTools "Read,Grep,Glob,Write(.claude-review/**),Edit(.claude-review/**),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(cat /tmp/changed.txt)" \
-            > /tmp/claude-output.txt 2>&1 || echo "Claude exited non-zero; treating as needs_human."
-          tail -n 40 /tmp/claude-output.txt
+            --output-format json \
+            --allowedTools "Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(cat /tmp/changed.txt)" \
+            > /tmp/claude.json 2> /tmp/claude-stderr.txt || echo "Claude exited non-zero."
+          tail -n 20 /tmp/claude-stderr.txt || true
+
+          # Claude returns its review as output (it writes no files, so repo hooks can't block it).
+          jq -r '.result // empty' /tmp/claude.json > /tmp/result.txt 2>/dev/null || true
+          python3 - <<'PY'
+          import json, pathlib, re
+          text = pathlib.Path('/tmp/result.txt').read_text() if pathlib.Path('/tmp/result.txt').exists() else ''
+          # Use the LAST marker; read the first {...} after it, ignoring code fences.
+          i = text.rfind('<<<VERDICT>>>')
+          review = (text[:i] if i >= 0 else text).strip()
+          pathlib.Path('.claude-review/review.md').write_text(review or 'Claude returned no review text.')
+          verdict = None
+          if i >= 0:
+              m = re.search(r'\{.*?\}', text[i:].replace('```json', '').replace('```', ''), re.S)
+              try:
+                  verdict = json.loads(m.group(0)) if m else None
+              except ValueError as e:
+                  print('Verdict was not valid JSON:', e)
+          else:
+              print('No verdict marker in Claude output.')
+          if isinstance(verdict, dict):
+              # Unknown values never approve: normalise them to needs_human / high.
+              if verdict.get('decision') not in ('approve', 'needs_human', 'changes_requested'):
+                  verdict['decision'] = 'needs_human'
+              if verdict.get('risk') not in ('low', 'medium', 'high'):
+                  verdict['risk'] = 'high'
+              if not isinstance(verdict.get('blocking_findings'), int):
+                  verdict['blocking_findings'] = 1
+              pathlib.Path('.claude-review/verdict.json').write_text(json.dumps(verdict))
+          PY
 
       - name: Decide
         id: decide
@@ -112,7 +146,7 @@ jobs:
             DECISION=$(jq -r .decision "$V"); RISK=$(jq -r .risk "$V"); BLOCKING=$(jq -r .blocking_findings "$V")
           else
             DECISION=needs_human; RISK=unknown; BLOCKING=unknown
-            echo "Claude produced no valid verdict — needs a human." > .claude-review/review.md
+            printf '\n\n> No machine-readable verdict, so this needs a human. The review above is still the full review from Claude.\n' >> .claude-review/review.md
           fi
 
           # Fail safe: Claude's "approve" only stands if every hard rule also holds.
